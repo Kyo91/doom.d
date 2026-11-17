@@ -693,6 +693,14 @@ list; ON-ERROR receives an error string."
      ":PROPERTIES:\n"
      ":ID:       " (my/jira--node-id key) "\n"
      ":ROAM_REFS: " jira-url "\n"
+     ;; Duplicated from the `* Jira' drawer so vulpea indexes them as
+     ;; file-level note properties (used by `my/magit-jira-branch').
+     ":JIRA_KEY: " key "\n"
+     ":JIRA_PROJECT: " project "\n"
+     ":JIRA_TYPE: " issue-type "\n"
+     ":JIRA_STATUS: " status "\n"
+     ":JIRA_ASSIGNEE: " assignee "\n"
+     (if parent-key (concat ":JIRA_PARENT: " parent-key "\n") "")
      ":END:\n"
      "#+title: " key " — " summary "\n"
      "#+filetags: :jira:" (downcase project) ":\n\n"

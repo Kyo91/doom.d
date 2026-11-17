@@ -54,6 +54,7 @@
 
 (load! "org")
 (load! "jira")
+(load! "magit-jira")
 
 
 (defun open-ai-notes-dir ()

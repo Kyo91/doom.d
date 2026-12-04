@@ -371,15 +371,22 @@ advertised ID or its display name, matched case-insensitively."
               :custom (agent-shell-dispatch-global-mode 1))
 
 ;;; Hyperbole
-(after! hyperbole
+(use-package! hyperbole
+  :bind (("M-RET" . hkey-either)
+         ("M-<return>" . hkey-either))
+  :init 
+  (setq hsys-org-enable-smart-keys t)
   ;; Enable Hyperbole globally.
   (hyperbole-mode 1)
 
   ;; enable hywiki-mode and make HyWikiWords appear everywhere
   (hywiki-mode :all)
+  (setq hyrolo-file-list (list "~/.rolo.org" org-directory hywiki-directory)))
 
-  (setq hyrolo-file-list (list "~/.rolo.org" org-directory hywiki-directory)
-        hsys-org-enable-smart-keys t))
+(after! org
+  (map! :map org-mode-map
+        :n "M-RET" #'hkey-either
+        :n "M-<return>" #'hkey-either))
 
 ;; HyRolo searches should include work-only notes regardless of the buffer
 ;; from which the search is invoked.  Keep other Consult searches unchanged.
@@ -407,7 +414,11 @@ advertised ID or its display name, matched case-insensitively."
       :desc "Action" "a" #'hkey-either
       :desc "Toggle Hyperbole mode" "m" #'hyperbole-mode)
 
-(setopt pilish-input-window-height 0.25)
+(use-package! pilish
+
+  :config
+  (setopt pilish-input-window-height 0.25
+          pilish-jump-to-answer t))
 
 ;; Include Git-ignored files when searching the agenda project, but leave
 ;; other projects' ignore behavior unchanged.

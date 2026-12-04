@@ -180,8 +180,9 @@ questions are listed at the very end for reference."
       vulpea-db-location (file-name-concat doom-profile-data-dir "vulpea.db")
       ;; Existing notes use org-roam's alias property.
       vulpea-buffer-alias-property "ROAM_ALIASES"
-      ;; Same file naming as the old org-roam templates.
-      vulpea-create-default-template '(:file-name "${timestamp}-${slug}.org")
+      ;; Fallback for callers that pass no :file-name (e.g. vulpea-mcp's create-note);
+      ;; `my/vulpea-templates' always set their own, so this only routes those to work/.
+      vulpea-create-default-template '(:file-name "work/${timestamp}-${slug}.org")
       vulpea-db-sync-verbose nil)
 
 (defvar my/vulpea-templates

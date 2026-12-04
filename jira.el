@@ -1,6 +1,8 @@
 ;;; jira.el -*- lexical-binding: t; -*-
 
-;; Read-only Jira Data Center support.
+;; Jira Data Center support.  Everything is read-only except
+;; `my/update-program-status', which edits a Program's Status Update and
+;; Health fields.
 
 (require 'auth-source)
 (require 'cl-lib)
@@ -15,7 +17,7 @@
 (defvar url-http-response-status)
 
 (defgroup my-jira nil
-  "Read-only access to Jira from Emacs."
+  "Access to Jira from Emacs."
   :group 'tools)
 
 (defcustom my/jira-base-url "https://jira.drwholdings.com"
@@ -230,19 +232,14 @@ an error string."
              ((not (and (integerp url-http-response-status)
                         (<= 200 url-http-response-status)
                         (< url-http-response-status 300)))
-              (setq error-text
-                    (format "Request %s returned HTTP %s"
-                            path (or url-http-response-status "unknown"))))
+              (let ((detail (my/jira--response-error-detail)))
+                (setq error-text
+                      (format "Request %s returned HTTP %s%s"
+                              path (or url-http-response-status "unknown")
+                              (if detail (concat ": " detail) "")))))
              (t
               (condition-case err
-                  (progn
-                    (goto-char url-http-end-of-headers)
-                    (setq result
-                          (json-parse-buffer
-                           :object-type 'alist
-                           :array-type 'list
-                           :null-object nil
-                           :false-object nil)))
+                  (setq result (my/jira--response-json))
                 (error
                  (setq error-text
                        (format "Invalid JSON from %s: %s"
@@ -261,19 +258,65 @@ an error string."
            (my/jira--fail-operation operation
                                     (error-message-string err))))))))
 
+(defun my/jira--response-json ()
+  "Parse the JSON body of the current URL response buffer.
+
+Return nil when the body is empty, as for HTTP 204 No Content."
+  (goto-char url-http-end-of-headers)
+  (skip-chars-forward " \t\r\n")
+  (unless (eobp)
+    (json-parse-buffer :object-type 'alist
+                       :array-type 'list
+                       :null-object nil
+                       :false-object nil)))
+
+(defun my/jira--response-error-detail ()
+  "Return Jira's error messages from the current response buffer, or nil."
+  (condition-case nil
+      (let* ((json (my/jira--response-json))
+             (messages
+              (append
+               (seq-filter #'stringp (alist-get 'errorMessages json))
+               (mapcar (lambda (entry)
+                         (format "%s: %s" (car entry) (cdr entry)))
+                       (alist-get 'errors json)))))
+        (when messages
+          (string-join messages "; ")))
+    (error nil)))
+
+(defun my/jira--encode-json (value)
+  "Return VALUE serialized as a unibyte UTF-8 JSON string."
+  (let ((json (json-serialize value)))
+    (if (multibyte-string-p json)
+        (encode-coding-string json 'utf-8 t)
+      json)))
+
 (defun my/jira--get-json-async
     (operation path query on-success on-error)
   "Asynchronously GET Jira PATH with QUERY for OPERATION.
 
-ON-SUCCESS receives parsed JSON. ON-ERROR receives a sanitized error string.
-The credential and response are never written to disk."
+ON-SUCCESS receives parsed JSON. ON-ERROR receives a sanitized error string."
+  (my/jira--request-json-async
+   operation "GET" path query nil on-success on-error))
+
+(defun my/jira--request-json-async
+    (operation method path query body on-success on-error)
+  "Asynchronously send an HTTP METHOD request to Jira PATH for OPERATION.
+
+QUERY is an optional query alist. BODY, when non-nil, is serialized as JSON.
+ON-SUCCESS receives parsed JSON, or nil for an empty response. ON-ERROR
+receives a sanitized error string. The credential and response are never
+written to disk."
   (when (my/jira--operation-live-p operation)
     (condition-case err
-        (let* ((url-request-method "GET")
+        (let* ((url-request-method method)
                (url-request-extra-headers
                 `(("Authorization" . ,(concat "Bearer " (my/jira--pat)))
-                  ("Accept" . "application/json")))
-               (url-user-agent "Emacs Jira read-only client")
+                  ("Accept" . "application/json")
+                  ,@(when body
+                      '(("Content-Type" . "application/json")))))
+               (url-request-data (and body (my/jira--encode-json body)))
+               (url-user-agent "Emacs Jira client")
                (request-url (my/jira--url path query))
                buffer)
           (setq buffer
@@ -759,6 +802,13 @@ list; ON-ERROR receives an error string."
 
 Only the property drawer below the generated `* Jira' heading is inspected;
 status-like text in the user-owned Notes subtree is ignored."
+  (my/jira--node-file-property file "JIRA_STATUS"))
+
+(defun my/jira--node-file-property (file property)
+  "Return generated PROPERTY from node FILE's `* Jira' drawer, or nil.
+
+The drawer's `JIRA_KEY' must match FILE's base name. Text in the user-owned
+Notes subtree is ignored."
   (when (file-readable-p file)
     (with-temp-buffer
       (insert-file-contents file)
@@ -782,7 +832,7 @@ status-like text in the user-owned Notes subtree is ignored."
               (setq key (match-string-no-properties 1)))
             (goto-char section-start)
             (when (re-search-forward
-                   (rx line-start ":JIRA_STATUS:" (+ blank)
+                   (rx line-start ":" (literal property) ":" (+ blank)
                        (group (* nonl)) line-end)
                    section-end t)
               (setq status (string-trim (match-string-no-properties 1))))
@@ -1434,6 +1484,446 @@ issue summaries, descriptions, comments, or issue keys."
       (error
        (my/jira--fail-operation operation (error-message-string err))))
     operation))
+
+;;; Program status updates (writes to Jira)
+
+(declare-function vulpea-db-query-by-tags-some "vulpea-db-query")
+(declare-function vulpea-note-properties "vulpea-note")
+(declare-function vulpea-note-title "vulpea-note")
+(declare-function org-element-context "org-element")
+(declare-function org-element-property "org-element")
+(declare-function org-element-type "org-element")
+(declare-function evil-insert-state "evil-states")
+(declare-function evil-define-key* "evil-core")
+(defvar evil-mode)
+(defvar embark-general-map)
+(defvar embark-target-finders)
+(defvar embark-keymap-alist)
+(defvar embark-vulpea-note-map)
+
+(defcustom my/jira-program-issue-type "Program"
+  "Jira issue type name accepted by `my/update-program-status'."
+  :type 'string
+  :group 'my-jira)
+
+(defcustom my/jira-program-projects '(UPORC)
+  "Projects whose Program notes are offered by `my/update-program-status'."
+  :type '(repeat symbol)
+  :group 'my-jira)
+
+(defcustom my/jira-program-status-field "customfield_22516"
+  "Jira custom field ID of a Program's Status Update text."
+  :type 'string
+  :group 'my-jira)
+
+(defcustom my/jira-program-health-field "customfield_10103"
+  "Jira custom field ID of a Program's Health radio buttons."
+  :type 'string
+  :group 'my-jira)
+
+(defcustom my/jira-program-status-prefill t
+  "When non-nil, start the status buffer with the current Status Update."
+  :type 'boolean
+  :group 'my-jira)
+
+(defconst my/jira--program-status-scissors
+  "# ------------------------ >8 ------------------------"
+  "Line separating the status text from ignored help text.")
+
+(defconst my/jira--program-health-none "None"
+  "Health choice that clears the Health field.")
+
+(defvar-local my/jira--program-status-context nil
+  "Plist describing the Program edited in the current status buffer.")
+
+(defun my/jira--strip-html (value)
+  "Return VALUE with HTML tags removed and whitespace trimmed."
+  (string-trim (replace-regexp-in-string "<[^>]*>" "" (or value ""))))
+
+(defun my/jira--program-health-options (field-meta)
+  "Return Health choices from editmeta FIELD-META as (NAME . ID) pairs.
+
+Jira labels are HTML such as <font color=\"green\">Green</font>, so only
+their text is shown."
+  (mapcar (lambda (option)
+            (cons (my/jira--strip-html (alist-get 'value option))
+                  (alist-get 'id option)))
+          (alist-get 'allowedValues field-meta)))
+
+(defun my/jira--program-health-name (value)
+  "Return the readable name of Health field VALUE, or nil when unset."
+  (when value
+    (let ((name (my/jira--strip-html (alist-get 'value value))))
+      (unless (string-empty-p name) name))))
+
+(defun my/jira--program-status-request-body (text health-id)
+  "Return the PUT body setting Status Update TEXT and HEALTH-ID.
+
+HEALTH-ID is an option ID string, `:null' to clear Health, or nil to leave
+Health unchanged."
+  `((fields
+     . ((,(intern my/jira-program-status-field) . ,text)
+        ,@(cond ((eq health-id :null)
+                 `((,(intern my/jira-program-health-field) . :null)))
+                (health-id
+                 `((,(intern my/jira-program-health-field)
+                    . ((id . ,health-id))))))))))
+
+(defun my/jira--program-node-p (key)
+  "Return non-nil when KEY has a cached note for a configured Program."
+  (and (my/jira--valid-key-p key)
+       (memq (intern (car (split-string key "-"))) my/jira-program-projects)
+       (equal (my/jira--node-file-property (my/jira--node-file key)
+                                           "JIRA_TYPE")
+              my/jira-program-issue-type)))
+
+(defun my/jira--org-jira-link-at-point ()
+  "Return (KEY BEG . END) for an Org `id:jira-KEY' link at point, or nil."
+  (when (derived-mode-p 'org-mode)
+    (let ((context (org-element-context)))
+      (when (and (eq (org-element-type context) 'link)
+                 (equal (org-element-property :type context) "id"))
+        (let ((path (org-element-property :path context)))
+          (when (and path (string-prefix-p "jira-" path))
+            (let ((key (string-remove-prefix "jira-" path)))
+              (when (my/jira--valid-key-p key)
+                (cons key
+                      (cons (org-element-property :begin context)
+                            (- (org-element-property :end context)
+                               (or (org-element-property :post-blank
+                                                         context)
+                                   0))))))))))))
+
+(defun my/jira--issue-target-at-point ()
+  "Return (KEY BEG . END) for a Jira link or raw key at point, or nil."
+  (or (my/jira--org-jira-link-at-point)
+      (when-let* ((bounds (my/jira--key-bounds-at-point)))
+        (cons (buffer-substring-no-properties (car bounds) (cdr bounds))
+              bounds))))
+
+(defun my/jira--program-key-at-point ()
+  "Return the Program key at point or of the visited note, or nil."
+  (seq-find #'my/jira--program-node-p
+            (delq nil
+                  (list (car (my/jira--issue-target-at-point))
+                        (and buffer-file-name
+                             (file-name-base buffer-file-name))))))
+
+(defun my/jira--program-candidates ()
+  "Return completion candidates \"KEY  Summary\" for cached Programs."
+  (require 'vulpea)
+  (let ((projects (mapcar #'symbol-name my/jira-program-projects))
+        candidates)
+    (dolist (note (vulpea-db-query-by-tags-some '("jira")))
+      (let* ((props (vulpea-note-properties note))
+             (key (cdr (assoc "JIRA_KEY" props))))
+        (when (and key
+                   (equal (cdr (assoc "JIRA_TYPE" props))
+                          my/jira-program-issue-type)
+                   (member (cdr (assoc "JIRA_PROJECT" props)) projects)
+                   (not (member (cdr (assoc "JIRA_STATUS" props))
+                                my/jira-excluded-statuses)))
+          (push (concat key "  "
+                        (string-trim-left
+                         (string-remove-prefix key (vulpea-note-title note))
+                         "[ \t—–:-]+"))
+                candidates))))
+    (sort candidates #'string-lessp)))
+
+(defun my/jira--normalize-program-key (input)
+  "Return the Jira key at the start of INPUT, accepting `jira-KEY' IDs."
+  (let ((key (car (split-string (string-trim (or input ""))))))
+    (and key (string-remove-prefix "jira-" key))))
+
+(defun my/jira--read-program-key ()
+  "Read a cached Program key, defaulting to the Program at point."
+  (let* ((default (my/jira--program-key-at-point))
+         (candidates (my/jira--program-candidates))
+         (table (lambda (string pred action)
+                  (if (eq action 'metadata)
+                      '(metadata (category . jira-program))
+                    (complete-with-action action candidates string pred)))))
+    (my/jira--normalize-program-key
+     (completing-read "Update Program status: " table nil nil nil nil
+                      (and default
+                           (or (seq-find (lambda (candidate)
+                                           (string-prefix-p
+                                            (concat default " ") candidate))
+                                         candidates)
+                               default))))))
+
+(defvar my/jira-program-status-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-c") #'my/jira-program-status-finish)
+    (define-key map (kbd "C-c C-k") #'my/jira-program-status-cancel)
+    map)
+  "Keymap for `my/jira-program-status-mode'.")
+
+(define-derived-mode my/jira-program-status-mode text-mode "Jira-Status"
+  "Major mode for writing a Jira Program Status Update.
+
+Text above the scissors line is sent to Jira. \\<my/jira-program-status-mode-map>\\[my/jira-program-status-finish] chooses Health and submits;
+\\[my/jira-program-status-cancel] discards the edit.")
+
+(with-eval-after-load 'evil
+  (evil-define-key* 'normal my/jira-program-status-mode-map
+    "ZZ" #'my/jira-program-status-finish
+    "ZQ" #'my/jira-program-status-cancel))
+
+(defun my/jira--program-status-buffer-text ()
+  "Return the status text above the scissors line, normalized."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((end (if (re-search-forward
+                    (concat "^" (regexp-quote my/jira--program-status-scissors)
+                            "$")
+                    nil t)
+                   (match-beginning 0)
+                 (point-max))))
+      (string-trim
+       (replace-regexp-in-string
+        "[ \t]+$" "" (buffer-substring-no-properties (point-min) end))))))
+
+(defun my/jira--program-status-buffer-name (key)
+  "Return the status edit buffer name for KEY."
+  (format "*Jira Program Status: %s*" key))
+
+(defun my/jira--open-program-status-buffer (context)
+  "Display a status edit buffer for Program CONTEXT, a plist."
+  (let ((buffer (get-buffer-create
+                 (my/jira--program-status-buffer-name
+                  (plist-get context :key))))
+        (text (if my/jira-program-status-prefill
+                  (plist-get context :status-text)
+                "")))
+    (with-current-buffer buffer
+      (my/jira-program-status-mode)
+      (setq my/jira--program-status-context context)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (unless (string-empty-p text)
+          (insert text "\n"))
+        (insert
+         "\n"
+         (propertize
+          (concat
+           my/jira--program-status-scissors "\n"
+           "# Do not modify or remove the line above.\n"
+           "# Everything below it is ignored.\n"
+           "#\n"
+           "# Program: " (plist-get context :key) " — "
+           (plist-get context :summary) "\n"
+           "# Health:  " (or (plist-get context :health)
+                             my/jira--program-health-none) "\n"
+           (if my/jira-program-status-prefill
+               ""
+             (concat "#\n# Current Status Update:\n"
+                     (mapconcat (lambda (line) (concat "#   " line))
+                                (split-string (plist-get context :status-text)
+                                              "\n")
+                                "\n")
+                     "\n"))
+           "#\n"
+           "# C-c C-c or ZZ: choose Health and update Jira\n"
+           "# C-c C-k or ZQ: cancel\n")
+          'font-lock-face 'font-lock-comment-face))
+        (set-buffer-modified-p nil)
+        (goto-char (point-min))))
+    (pop-to-buffer buffer)
+    (when (and (bound-and-true-p evil-mode) (string-empty-p text))
+      (evil-insert-state))
+    buffer))
+
+(defun my/jira--close-program-status-buffer (buffer)
+  "Close the status edit BUFFER and its window."
+  (when (buffer-live-p buffer)
+    (if-let* ((window (get-buffer-window buffer)))
+        (quit-window t window)
+      (kill-buffer buffer))))
+
+(defun my/jira--program-status-context (key response)
+  "Validate Jira RESPONSE for Program KEY and return an edit context."
+  (let* ((fields (alist-get 'fields response))
+         (editmeta (alist-get 'fields (alist-get 'editmeta response)))
+         (status-field (intern my/jira-program-status-field))
+         (health-field (intern my/jira-program-health-field))
+         (type (alist-get 'name (alist-get 'issuetype fields))))
+    (unless (equal type my/jira-program-issue-type)
+      (error "%s is a %s, not a %s" key type my/jira-program-issue-type))
+    (unless (and (assq status-field editmeta) (assq health-field editmeta))
+      (error "Jira does not allow you to edit Status Update and Health on %s"
+             key))
+    (list :key key
+          :summary (my/jira--single-line (alist-get 'summary fields))
+          :status-text (replace-regexp-in-string
+                        "\r\n?" "\n"
+                        (string-trim (or (alist-get status-field fields) "")))
+          :health (my/jira--program-health-name
+                   (alist-get health-field fields))
+          :health-options (my/jira--program-health-options
+                           (alist-get health-field editmeta)))))
+
+;;;###autoload
+(defun my/update-program-status (key)
+  "Edit the Status Update and Health of the cached Jira Program KEY.
+
+The current values are fetched, then a buffer opens for the new status.
+Type \\<my/jira-program-status-mode-map>\\[my/jira-program-status-finish] (or ZZ) to choose Health, defaulting to its
+current value, and update Jira. Type \\[my/jira-program-status-cancel] (or ZQ) to cancel.
+
+Interactively, complete over cached Programs in `my/jira-program-projects',
+defaulting to the Program at point."
+  (interactive (list (my/jira--read-program-key)))
+  (let* ((key (my/jira--normalize-program-key key))
+         (existing (and key (get-buffer
+                             (my/jira--program-status-buffer-name key)))))
+    (unless (my/jira--valid-key-p key)
+      (user-error "Invalid Jira key: %S" key))
+    (unless (my/jira--program-node-p key)
+      (user-error "%s is not a cached %s note in %s"
+                  key my/jira-program-issue-type
+                  (mapconcat #'symbol-name my/jira-program-projects ", ")))
+    (if (buffer-live-p existing)
+        (pop-to-buffer existing)
+      (let ((operation (my/jira--start-operation 'program-status)))
+        (setf (my/jira-operation-phase operation) 'fetching-program)
+        (message "Fetching %s status..." key)
+        (condition-case err
+            (my/jira--get-json-async
+             operation (concat "/rest/api/2/issue/" key)
+             `(("fields" ,(string-join
+                           (list "summary" "issuetype"
+                                 my/jira-program-status-field
+                                 my/jira-program-health-field)
+                           ","))
+               ("expand" "editmeta"))
+             (lambda (response)
+               (let ((context (my/jira--program-status-context key response)))
+                 (my/jira--finish-operation
+                  operation (format "Editing %s status" key))
+                 ;; Leave the URL callback before changing windows.
+                 (run-at-time 0 nil #'my/jira--open-program-status-buffer
+                              context)))
+             (lambda (error-text)
+               (my/jira--fail-operation operation error-text)))
+          (error
+           (my/jira--fail-operation operation (error-message-string err))))
+        operation))))
+
+(defun my/jira--read-program-health (context)
+  "Read a Health name for CONTEXT and return its option ID or `:null'."
+  (let* ((options (plist-get context :health-options))
+         (current (or (plist-get context :health)
+                      my/jira--program-health-none))
+         (choices (cons my/jira--program-health-none (mapcar #'car options)))
+         (choice (completing-read
+                  (format "Health for %s (default %s): "
+                          (plist-get context :key) current)
+                  choices nil t nil nil current)))
+    (if (equal choice my/jira--program-health-none)
+        :null
+      (or (cdr (assoc choice options))
+          (user-error "Unknown Health: %s" choice)))))
+
+(defun my/jira-program-status-finish ()
+  "Choose Health and send the current status buffer to Jira.
+
+The buffer is closed only after Jira accepts the update."
+  (interactive)
+  (let* ((context (or my/jira--program-status-context
+                      (user-error "Not a Jira Program status buffer")))
+         (key (plist-get context :key))
+         (text (my/jira--program-status-buffer-text)))
+    (when (string-empty-p text)
+      (user-error "Status Update is empty; type a status or cancel"))
+    (let* ((health-id (my/jira--read-program-health context))
+           (current-id (or (cdr (assoc (plist-get context :health)
+                                       (plist-get context :health-options)))
+                           :null))
+           (health-changed (not (equal health-id current-id)))
+           (body (my/jira--program-status-request-body
+                  text (and health-changed health-id)))
+           (buffer (current-buffer))
+           (operation (my/jira--start-operation 'program-update)))
+      (setf (my/jira-operation-phase operation) 'updating-program)
+      (message "Updating %s status..." key)
+      (condition-case err
+          (my/jira--request-json-async
+           operation "PUT" (concat "/rest/api/2/issue/" key) nil body
+           (lambda (_response)
+             (my/jira--finish-operation
+              operation
+              (format "Updated %s status%s" key
+                      (if health-changed
+                          (format " and Health (%s)"
+                                  (or (car (rassoc health-id
+                                                   (plist-get context
+                                                              :health-options)))
+                                      my/jira--program-health-none))
+                        "")))
+             (run-at-time 0 nil #'my/jira--close-program-status-buffer buffer))
+           (lambda (error-text)
+             (my/jira--fail-operation
+              operation
+              (format "%s (your text is kept in %s)"
+                      error-text (buffer-name buffer)))))
+        (error
+         (my/jira--fail-operation operation (error-message-string err)))))))
+
+(defun my/jira-program-status-cancel ()
+  "Discard the current Jira Program status edit."
+  (interactive)
+  (when (or (not (buffer-modified-p))
+            (y-or-n-p "Discard this status update? "))
+    (my/jira--close-program-status-buffer (current-buffer))
+    (message "Program status update canceled")))
+
+;;; Embark integration
+
+(defun my/jira-embark-program-target ()
+  "Embark target finder for cached Jira Programs at point in Org buffers.
+
+Recognizes `id:jira-KEY' links, including dashboard and Related links, and
+raw keys such as dashboard headings. Other Jira issues are ignored."
+  (when (derived-mode-p 'org-mode)
+    (when-let* ((target (my/jira--issue-target-at-point))
+                ((my/jira--program-node-p (car target))))
+      (cons 'jira-program target))))
+
+(defun my/jira-browse-issue (key)
+  "Open Jira KEY, or a \"KEY  Summary\" candidate, in the browser."
+  (interactive "sJira key: ")
+  (browse-url (my/jira--browse-url (my/jira--normalize-program-key key))))
+
+(defun my/jira-visit-issue-note (key)
+  "Visit the cached note for Jira KEY, or a \"KEY  Summary\" candidate."
+  (interactive "sJira key: ")
+  (find-file (my/jira--node-file (my/jira--normalize-program-key key))))
+
+(defvar my/jira-program-embark-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "u") #'my/update-program-status)
+    (define-key map (kbd "o") #'my/jira-browse-issue)
+    (define-key map (kbd "RET") #'my/jira-visit-issue-note)
+    map)
+  "Embark actions for cached Jira Programs.")
+
+(defun my/jira-embark-vulpea-update-program-status (id)
+  "Update the status of the Jira Program whose vulpea note ID is ID."
+  (interactive "sNote ID: ")
+  (my/update-program-status id))
+
+(with-eval-after-load 'embark
+  (set-keymap-parent my/jira-program-embark-map embark-general-map)
+  (setf (alist-get 'jira-program embark-keymap-alist)
+        'my/jira-program-embark-map)
+  ;; First, so Program actions come before generic link actions; cycle
+  ;; targets (or act again) to reach the Org link actions.
+  (add-hook 'embark-target-finders #'my/jira-embark-program-target))
+
+(with-eval-after-load 'embark-vulpea
+  (define-key embark-vulpea-note-map (kbd "u")
+              #'my/jira-embark-vulpea-update-program-status))
 
 (provide 'my-jira)
 ;;; jira.el ends here

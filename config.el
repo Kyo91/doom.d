@@ -420,6 +420,15 @@ advertised ID or its display name, matched case-insensitively."
   (setopt pilish-input-window-height 0.25
           pilish-jump-to-answer t))
 
+(defun my/pilish-start ()
+  "Split the frame side by side and run `pilish' in the right window.
+Only split when the selected window is the only window in the frame.
+With a prefix argument, `pilish' prompts for a session name."
+  (interactive)
+  (when (one-window-p t)
+    (select-window (split-window-right)))
+  (call-interactively #'pilish))
+
 ;; Include Git-ignored files when searching the agenda project, but leave
 ;; other projects' ignore behavior unchanged.
 (defun my/agenda-search-include-gitignored (args)

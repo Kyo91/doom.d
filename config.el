@@ -367,6 +367,18 @@ advertised ID or its display name, matched case-insensitively."
   :bind
   (("C-c a s" . agent-shell-sidebar-toggle)
    ("C-c a f" . agent-shell-sidebar-toggle-focus)))
+;;; Mermaid diagrams in org-babel
+(use-package! ob-mermaid
+  :after org
+  :config
+  ;; mmdc is installed only under asdf's Node 22, so the asdf shim fails in
+  ;; directories pinned to another Node version.  Point at it directly.
+  (let ((mmdc (expand-file-name
+               "~/.asdf/installs/nodejs/22.22.3/bin/mmdc")))
+    (when (file-executable-p mmdc)
+      (setq ob-mermaid-cli-path mmdc)))
+  (add-to-list 'org-babel-load-languages '(mermaid . t)))
+
 (use-package! agent-shell-dispatch :after agent-shell
               :custom (agent-shell-dispatch-global-mode 1))
 

@@ -80,3 +80,4 @@
 (package! hyperbole)
 
 (package! pilish)
+(package! ob-mermaid)

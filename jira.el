@@ -1487,6 +1487,7 @@ issue summaries, descriptions, comments, or issue keys."
 
 ;;; Program status updates (writes to Jira)
 
+(declare-function vulpea-db-get-by-id "vulpea-db-query")
 (declare-function vulpea-db-query-by-tags-some "vulpea-db-query")
 (declare-function vulpea-note-properties "vulpea-note")
 (declare-function vulpea-note-title "vulpea-note")
@@ -1913,6 +1914,27 @@ raw keys such as dashboard headings. Other Jira issues are ignored."
   (interactive "sNote ID: ")
   (my/update-program-status id))
 
+(defun my/jira--leading-key (title)
+  "Return the leading Jira issue key from TITLE, or nil."
+  (when (stringp title)
+    (let ((case-fold-search nil))
+      (when (string-match
+             (concat "\\`[[:space:]]*\\(" my/jira--key-regexp "\\)")
+             title)
+        (match-string 1 title)))))
+
+(defun my/embark-yank-jira-issue (id)
+  "Copy the leading Jira issue key from the title of vulpea note ID."
+  (interactive "sNote ID: ")
+  (let* ((note (or (vulpea-db-get-by-id id)
+                   (user-error "Cannot find vulpea note: %s" id)))
+         (title (vulpea-note-title note))
+         (key (or (my/jira--leading-key title)
+                  (user-error "No leading Jira issue key in note title: %s"
+                              title))))
+    (kill-new key)
+    (message "Copied Jira issue: %s" key)))
+
 (with-eval-after-load 'embark
   (set-keymap-parent my/jira-program-embark-map embark-general-map)
   (setf (alist-get 'jira-program embark-keymap-alist)
@@ -1923,7 +1945,9 @@ raw keys such as dashboard headings. Other Jira issues are ignored."
 
 (with-eval-after-load 'embark-vulpea
   (define-key embark-vulpea-note-map (kbd "u")
-              #'my/jira-embark-vulpea-update-program-status))
+              #'my/jira-embark-vulpea-update-program-status)
+  (define-key embark-vulpea-note-map (kbd "y")
+              '("yank issue" . my/embark-yank-jira-issue)))
 
 (provide 'my-jira)
 ;;; jira.el ends here

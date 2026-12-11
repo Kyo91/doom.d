@@ -50,6 +50,14 @@
 ;; (setq doom-theme 'doom-one)
 (setq doom-theme 'doom-solarized-light)
 
+;; Workaround for doom-themes + Emacs 31 face inheritance cycle:
+;; Emacs's built-in `gnus-group-news-low' inherits from `gnus-group-news-low-empty',
+;; while `doom-themes-base' reverses this (`gnus-group-news-low-empty' inherits from
+;; `gnus-group-news-low'). Creating a new frame (e.g. Corfu's child frame) triggers
+;; `face-spec-recalc' in an order that throws an inheritance cycle error.
+(custom-theme-set-faces! doom-theme
+  '(gnus-group-news-low-empty :inherit gnus-group-mail-1-empty :weight normal))
+
 (setq hywiki-directory "~/hywiki/")
 
 (load! "org")
